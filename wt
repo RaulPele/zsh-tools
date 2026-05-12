@@ -4,14 +4,14 @@
 # <repo>/.worktrees/<branch>.
 #
 # Install:
-#   1. Drop this file in a directory on your PATH, e.g. ~/.local/bin/wt
+#   1. Drop this file in ~/.local/bin/wt
 #   2. chmod +x ~/.local/bin/wt
-#   3. Add to ~/.zshrc:  eval "$(wt init zsh)"
+#   3. Run:  ~/.local/bin/wt setup
 #   4. Open a new shell (or `source ~/.zshrc`)
 #
-# The `init zsh` step registers a shell function wrapper so that
-# `wt create` can cd into the new worktree. Without it, `wt` still works,
-# but `wt create` only prints the path.
+# `setup` adds ~/.local/bin to PATH (if needed) and registers the shell
+# wrapper via `eval "$(wt init zsh)"`. It only edits ~/.zshrc when changes
+# are needed, and backs the file up first. Safe to re-run.
 #
 set -euo pipefail
 
@@ -50,6 +50,10 @@ Commands:
   init <shell>               Print a shell snippet that wraps wt with auto-cd
                              support. Supported shells: zsh.
                              Usage in ~/.zshrc:  eval "\$(wt init zsh)"
+  setup [<shell>]            One-shot install: add ~/.local/bin to PATH and
+                             the eval line to ~/.zshrc, both only if missing.
+                             Backs up ~/.zshrc on first change. Default shell
+                             is zsh.
   help                       Show this message.
 EOF
 }
@@ -221,6 +225,52 @@ EOF
     esac
 }
 
+cmd_setup() {
+    local shell="${1:-zsh}"
+    case "$shell" in
+        zsh) ;;
+        *) die "unknown shell: $shell (supported: zsh)" ;;
+    esac
+
+    local rc="$HOME/.zshrc"
+    touch "$rc"
+
+    local need_path=0 need_eval=0
+    # PATH is satisfied if either it's already in $PATH or already wired in $rc.
+    case ":$PATH:" in
+        *":$HOME/.local/bin:"*) ;;
+        *)
+            if ! grep -qF '.local/bin' "$rc"; then
+                need_path=1
+            fi
+            ;;
+    esac
+    if ! grep -qF 'wt init zsh' "$rc"; then
+        need_eval=1
+    fi
+
+    if [ "$need_path" -eq 0 ] && [ "$need_eval" -eq 0 ]; then
+        printf '%s: %s already configured; nothing to do\n' "$PROG" "$rc"
+        return 0
+    fi
+
+    local bk
+    bk="${rc}.bak.$(date +%Y%m%d-%H%M%S)"
+    cp "$rc" "$bk"
+    printf '%s: backed up %s -> %s\n' "$PROG" "$rc" "$bk"
+
+    if [ "$need_path" -eq 1 ]; then
+        printf '\n# Added by `wt setup`: put ~/.local/bin on PATH\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$rc"
+        printf '%s: added ~/.local/bin to PATH in %s\n' "$PROG" "$rc"
+    fi
+    if [ "$need_eval" -eq 1 ]; then
+        printf '\n# Added by `wt setup`: shell wrapper for auto-cd on `wt create`\neval "$(wt init zsh)"\n' >> "$rc"
+        printf '%s: added shell wrapper to %s\n' "$PROG" "$rc"
+    fi
+
+    printf '%s: open a new shell or run `source %s` to apply\n' "$PROG" "$rc"
+}
+
 main() {
     if [ $# -lt 1 ]; then
         usage
@@ -233,6 +283,7 @@ main() {
         list|ls)        cmd_list "$@" ;;
         rm|remove)      cmd_rm "$@" ;;
         init)           cmd_init "$@" ;;
+        setup)          cmd_setup "$@" ;;
         help|-h|--help) usage ;;
         *)              die "unknown command: $cmd (run '$PROG help')" ;;
     esac
