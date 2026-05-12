@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+#
+# wt — git worktree helper. Creates / lists / removes worktrees under
+# <repo>/.worktrees/<branch>.
+#
+# Install:
+#   1. Drop this file in a directory on your PATH, e.g. ~/.local/bin/wt
+#   2. chmod +x ~/.local/bin/wt
+#   3. Add to ~/.zshrc:  eval "$(wt init zsh)"
+#   4. Open a new shell (or `source ~/.zshrc`)
+#
+# The `init zsh` step registers a shell function wrapper so that
+# `wt create` can cd into the new worktree. Without it, `wt` still works,
+# but `wt create` only prints the path.
+#
+set -euo pipefail
+
+PROG="wt"
+
+err() { printf '%s: %s\n' "$PROG" "$*" >&2; }
+die() { err "$*"; exit 1; }
+
+require_git_repo() {
+    if ! git rev-parse --show-toplevel >/dev/null 2>&1; then
+        die "not inside a git repository"
+    fi
+}
+
+usage() {
+    cat <<EOF
+Usage: $PROG <command> [args]
+
+Commands:
+  create <branch> [<base>] [--no-cd]
+                             Create a worktree at <repo>/.worktrees/<branch>.
+                             If <branch> exists locally, checks it out.
+                             Otherwise creates a new branch from <base> (or
+                             HEAD when <base> is omitted).
+                             By default, the shell wrapper cd's into the new
+                             worktree on success. Pass --no-cd to skip that.
+                             (The flag only takes effect when wt is loaded
+                             via \`eval "\$(wt init zsh)"\`; the script alone
+                             just prints the path.)
+  list                       List worktrees in the current repo. The current
+                             worktree is marked with '*'.
+  rm <branch> [--force]      Remove the worktree associated with <branch>.
+                             Refuses if it has uncommitted changes unless
+                             --force is given. The branch itself is not
+                             deleted.
+  init <shell>               Print a shell snippet that wraps wt with auto-cd
+                             support. Supported shells: zsh.
+                             Usage in ~/.zshrc:  eval "\$(wt init zsh)"
+  help                       Show this message.
+EOF
+}
+
+cmd_create() {
+    local branch="" base=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --no-cd) ;;
+            -*) die "unknown option: $1" ;;
+            *)
+                if [ -z "$branch" ]; then
+                    branch="$1"
+                elif [ -z "$base" ]; then
+                    base="$1"
+                else
+                    die "usage: $PROG create <branch> [<base>] [--no-cd]"
+                fi
+                ;;
+        esac
+        shift
+    done
+    [ -n "$branch" ] || die "usage: $PROG create <branch> [<base>] [--no-cd]"
+    require_git_repo
+
+    local root
+    root=$(git rev-parse --show-toplevel)
+    local target="$root/.worktrees/$branch"
+
+    if [ -e "$target" ]; then
+        die "target path already exists: $target"
+    fi
+
+    if git show-ref --verify --quiet "refs/heads/$branch"; then
+        if [ -n "$base" ]; then
+            err "warning: branch '$branch' already exists; ignoring base '$base'"
+        fi
+        git worktree add "$target" "$branch"
+    else
+        if [ -n "$base" ]; then
+            git worktree add "$target" -b "$branch" "$base"
+        else
+            git worktree add "$target" -b "$branch"
+        fi
+    fi
+
+    printf '%s\n' "$target"
+}
+
+cmd_list() {
+    require_git_repo
+
+    local cur_root
+    cur_root=$(git rev-parse --show-toplevel 2>/dev/null || printf '')
+
+    local path="" branch="" detached=""
+    while IFS= read -r line; do
+        if [ -z "$line" ]; then
+            if [ -n "$path" ]; then
+                local marker=" "
+                if [ "$path" = "$cur_root" ]; then
+                    marker="*"
+                fi
+                local label="$branch"
+                if [ -z "$label" ]; then
+                    if [ -n "$detached" ]; then
+                        label="(detached)"
+                    else
+                        label="(unknown)"
+                    fi
+                fi
+                printf '%s %-32s -> %s\n' "$marker" "$label" "$path"
+            fi
+            path=""; branch=""; detached=""
+            continue
+        fi
+        case "$line" in
+            "worktree "*) path="${line#worktree }" ;;
+            "branch refs/heads/"*) branch="${line#branch refs/heads/}" ;;
+            "detached") detached="1" ;;
+        esac
+    done < <(git worktree list --porcelain; printf '\n')
+}
+
+cmd_rm() {
+    local force="" branch=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --force|-f) force="1" ;;
+            -*) die "unknown option: $1" ;;
+            *)
+                if [ -n "$branch" ]; then
+                    die "usage: $PROG rm <branch> [--force]"
+                fi
+                branch="$1"
+                ;;
+        esac
+        shift
+    done
+    [ -n "$branch" ] || die "usage: $PROG rm <branch> [--force]"
+    require_git_repo
+
+    local path="" cur_path="" cur_branch=""
+    while IFS= read -r line; do
+        if [ -z "$line" ]; then
+            if [ -n "$cur_branch" ] && [ "$cur_branch" = "$branch" ]; then
+                path="$cur_path"
+            fi
+            cur_path=""; cur_branch=""
+            continue
+        fi
+        case "$line" in
+            "worktree "*) cur_path="${line#worktree }" ;;
+            "branch refs/heads/"*) cur_branch="${line#branch refs/heads/}" ;;
+        esac
+    done < <(git worktree list --porcelain; printf '\n')
+
+    if [ -z "$path" ]; then
+        die "no worktree found for branch '$branch'"
+    fi
+
+    if [ -n "$(git -C "$path" status --porcelain 2>/dev/null)" ] && [ -z "$force" ]; then
+        die "worktree at $path has uncommitted changes; pass --force to remove anyway"
+    fi
+
+    if [ -n "$force" ]; then
+        git worktree remove --force "$path"
+    else
+        git worktree remove "$path"
+    fi
+
+    printf 'removed worktree: %s\n' "$path"
+    printf "hint: branch '%s' still exists. Run \`git branch -D %s\` to delete it.\n" "$branch" "$branch"
+}
+
+cmd_init() {
+    [ $# -eq 1 ] || die "usage: $PROG init <shell>  (supported: zsh)"
+    case "$1" in
+        zsh)
+            cat <<'EOF'
+wt() {
+    if [ "${1:-}" != "create" ]; then
+        command wt "$@"
+        return
+    fi
+
+    local arg no_cd=""
+    for arg in "$@"; do
+        if [ "$arg" = "--no-cd" ]; then
+            no_cd=1
+            break
+        fi
+    done
+
+    local out rc
+    out=$(command wt "$@")
+    rc=$?
+    [ -n "$out" ] && printf '%s\n' "$out"
+    [ $rc -eq 0 ] || return $rc
+
+    if [ -z "$no_cd" ]; then
+        local path="${out##*$'\n'}"
+        [ -d "$path" ] && cd "$path"
+    fi
+}
+EOF
+            ;;
+        *) die "unknown shell: $1 (supported: zsh)" ;;
+    esac
+}
+
+main() {
+    if [ $# -lt 1 ]; then
+        usage
+        exit 1
+    fi
+    local cmd="$1"
+    shift
+    case "$cmd" in
+        create)         cmd_create "$@" ;;
+        list|ls)        cmd_list "$@" ;;
+        rm|remove)      cmd_rm "$@" ;;
+        init)           cmd_init "$@" ;;
+        help|-h|--help) usage ;;
+        *)              die "unknown command: $cmd (run '$PROG help')" ;;
+    esac
+}
+
+main "$@"
